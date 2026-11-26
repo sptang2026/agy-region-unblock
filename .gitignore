@@ -5,3 +5,4 @@ __pycache__/
 *.bak
 warp_cred.json
 .tmp/
+.agents/
