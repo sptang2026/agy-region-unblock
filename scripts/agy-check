@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""
+agy-check: 零第三方依赖的一键 Clash Verge Rev 节点体检工具
+功能：并发检测订阅节点的真实出口 IP、Cloudflare 地区、Google 官方地区判定与 CloudCode TLS 延迟。
+特点：不改动当前代理连接、不消耗 AI 额度、支持宿主开/关 TUN 两种状态、纯标准库（无 PyYAML 亦可自动调用 macOS 原生 ruby 解析 YAML）。
+
+用法:
+  agy-check                # 体检当前激活的订阅
+  agy-check --all          # 体检所有已导入的订阅
+  agy-check --json         # 输出 JSON（供脚本/Agent 调用）
+"""
+import argparse
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+DEFAULT_CLASH_DIR = pathlib.Path.home() / "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev"
+DEFAULT_MIHOMO = "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo"
+INFO_RE = re.compile(r"剩余流量|距离下次|套餐到期|官网|到期|重置|流量|过期|客服|群组|通知|公告|Expire|Traffic", re.I)
+BAD_COUNTRIES = {"China", "Iran", "Hong Kong", "Russia", "North Korea", "Syria", "Cuba", "Belarus"}
+
+
+def parse_yaml(text: str):
+    """Zero-dependency YAML loader: uses PyYAML if present, otherwise falls back to macOS native Ruby YAML."""
+    try:
+        import yaml  # type: ignore
+        return yaml.safe_load(text) or {}
+    except ImportError:
+        pass
+
+    ruby_code = (
+        "require 'yaml'; require 'json'; require 'date'; "
+        "raw = STDIN.read; "
+        "obj = begin; YAML.safe_load(raw, permitted_classes: [Symbol, Date, Time], aliases: true); "
+        "rescue ArgumentError; YAML.safe_load(raw, [Symbol, Date, Time], [], true); end; "
+        "puts JSON.generate(obj || {})"
+    )
+    res = subprocess.run(["/usr/bin/ruby", "-e", ruby_code], input=text, text=True, capture_output=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"YAML parse failed via native ruby: {res.stderr.strip()[:200]}")
+    return json.loads(res.stdout or "{}")
+
+
+def detect_physical_iface():
+    """Detect active physical interface (e.g. en0) to bypass host TUN utun when host TUN is enabled."""
+    out = subprocess.run(["route", "-n", "get", "223.5.5.5"], capture_output=True, text=True).stdout
+    m = re.search(r"interface:\s*(\S+)", out)
+    if m and not m.group(1).startswith("utun"):
+        return m.group(1)
+    for iface in ("en0", "en1"):
+        chk = subprocess.run(["ifconfig", iface], capture_output=True, text=True).stdout
+        if "status: active" in chk:
+            return iface
+    return None
+
+
+def host_tun_enabled(clash_dir: pathlib.Path) -> bool:
+    verge = clash_dir / "verge.yaml"
+    if verge.exists():
+        txt = verge.read_text(encoding="utf-8", errors="ignore")
+        if re.search(r"^\s*enable_tun_mode\s*:\s*true\b", txt, re.M | re.I):
+            return True
+    return False
+
+
+def load_subscriptions(clash_dir: pathlib.Path, scan_all: bool):
+    pf_index = clash_dir / "profiles.yaml"
+    if not pf_index.exists():
+        return []
+    py = parse_yaml(pf_index.read_text(encoding="utf-8", errors="ignore"))
+    current_uid = py.get("current")
+    targets = []
+    for it in py.get("items", []) or []:
+        if not isinstance(it, dict) or it.get("type") != "remote":
+            continue
+        if scan_all or it.get("uid") == current_uid:
+            fname = it.get("file")
+            if not fname:
+                continue
+            pf = clash_dir / "profiles" / fname
+            if pf.exists():
+                targets.append((str(it.get("name") or it.get("uid")), pf))
+    return targets
+
+
+def build_probe_dns(sub_data_list, iface_suffix: str):
+    policy = {}
+    for data in sub_data_list:
+        sub_pns = ((data.get("dns") or {}).get("proxy-server-nameserver")) or []
+        if sub_pns:
+            pns_bound = [f"{u}{iface_suffix}" if iface_suffix and "#" not in str(u) else str(u) for u in sub_pns]
+            for pr in data.get("proxies", []) or []:
+                if not isinstance(pr, dict):
+                    continue
+                srv = pr.get("server")
+                if srv and not re.match(r"^\d+\.\d+\.\d+\.\d+$", str(srv)):
+                    policy[str(srv)] = pns_bound
+
+    base_dns = [f"223.5.5.5{iface_suffix}", f"119.29.29.29{iface_suffix}"]
+    return {
+        "enable": True,
+        "enhanced-mode": "redir-host",
+        "default-nameserver": base_dns,
+        "nameserver": base_dns,
+        "proxy-server-nameserver": base_dns,
+        "proxy-server-nameserver-policy": policy,
+    }
+
+
+def probe_node(item):
+    sub_name, node_name, port = item
+    px = f"http://127.0.0.1:{port}"
+
+    cf = subprocess.run(
+        ["curl", "-sS", "--max-time", "6", "-x", px, "https://www.cloudflare.com/cdn-cgi/trace"],
+        capture_output=True, text=True
+    ).stdout
+    m_ip = re.search(r"ip=(.+)", cf)
+    m_loc = re.search(r"loc=(.+)", cf)
+    ip = m_ip.group(1).strip() if m_ip else "-"
+    cf_loc = m_loc.group(1).strip() if m_loc else "TIMEOUT"
+
+    if cf_loc == "TIMEOUT":
+        return {
+            "subscription": sub_name, "name": node_name, "ip": ip, "cf_loc": cf_loc,
+            "google_country": "-", "tls_ms": None, "status": "red", "verdict": "🔴 无法连通"
+        }
+
+    pol = subprocess.run(
+        ["curl", "-sS", "-L", "--max-time", "6", "-x", px, "https://policies.google.com/terms?hl=en"],
+        capture_output=True, text=True
+    ).stdout
+    m_pol = re.search(r"Country version:\s*</[^>]+>\s*([^<\n]+)", pol) or re.search(r"Country version:([^<\n]{2,40})", pol)
+    g_country = m_pol.group(1).strip() if m_pol else "Unknown"
+
+    tls = subprocess.run(
+        ["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code} %{time_appconnect}", "--max-time", "6", "-x", px, "https://daily-cloudcode-pa.googleapis.com/"],
+        capture_output=True, text=True
+    ).stdout.strip()
+    parts = tls.split()
+    tls_ms = int(float(parts[1]) * 1000) if len(parts) == 2 and parts[0] != "000" else None
+
+    if g_country in BAD_COUNTRIES:
+        status, verdict = "red", f"🔴 禁区({g_country})"
+    elif tls_ms is None:
+        status, verdict = "red", "🔴 连不上Google"
+    elif g_country == "Unknown":
+        status, verdict = "yellow", "🟡 判定超时(需重试)"
+    elif ":" in ip:
+        status, verdict = "yellow", "🟡 IPv6共享(易风控)"
+    else:
+        status, verdict = "green", "🟢 干净推荐"
+
+    return {
+        "subscription": sub_name, "name": node_name, "ip": ip, "cf_loc": cf_loc,
+        "google_country": g_country, "tls_ms": tls_ms, "status": status, "verdict": verdict
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(description="一键体检 Clash Verge Rev 订阅节点的 Google/Antigravity 可用性")
+    ap.add_argument("--all", action="store_true", help="体检所有已导入的订阅（默认仅当前激活订阅）")
+    ap.add_argument("--json", action="store_true", help="输出 JSON 格式（供脚本或 Agent 读取）")
+    ap.add_argument("--clash-dir", default=str(DEFAULT_CLASH_DIR), help="Clash Verge Rev 数据目录")
+    ap.add_argument("--mihomo", default=DEFAULT_MIHOMO, help="verge-mihomo 可执行文件路径")
+    args = ap.parse_args()
+
+    clash_dir = pathlib.Path(args.clash_dir).expanduser()
+    if not pathlib.Path(args.mihomo).exists():
+        print(f"未找到 Clash Verge 内核: {args.mihomo}", file=sys.stderr)
+        sys.exit(1)
+
+    subs = load_subscriptions(clash_dir, args.all)
+    if not subs:
+        print(f"未在 {clash_dir} 找到任何 Clash Verge 远程订阅。", file=sys.stderr)
+        sys.exit(1)
+
+    use_tun_bypass = host_tun_enabled(clash_dir)
+    phys_iface = detect_physical_iface() if use_tun_bypass else None
+    iface_suffix = f"#{phys_iface}" if phys_iface else ""
+
+    tmp = pathlib.Path(f"/tmp/agy_check_{os.getpid()}_{int(time.time())}")
+    tmp.mkdir(parents=True, exist_ok=True)
+
+    proxies = []
+    listeners = []
+    tasks = []
+    sub_datas = []
+    port = 19150
+
+    for sub_name, pf in subs:
+        data = parse_yaml(pf.read_text(encoding="utf-8", errors="ignore"))
+        sub_datas.append(data)
+        for idx, p in enumerate(data.get("proxies", []) or []):
+            if not isinstance(p, dict):
+                continue
+            name = str(p.get("name") or "")
+            if not name or INFO_RE.search(name):
+                continue
+            p2 = dict(p)
+            uniq = f"N_{port}_{idx}"
+            p2["name"] = uniq
+            if phys_iface:
+                p2["interface-name"] = phys_iface
+            proxies.append(p2)
+            listeners.append({
+                "name": f"in_{port}",
+                "type": "mixed",
+                "port": port,
+                "listen": "127.0.0.1",
+                "proxy": uniq,
+            })
+            tasks.append((sub_name, name, port))
+            port += 1
+
+    if not tasks:
+        print("当前订阅中未找到可测节点。", file=sys.stderr)
+        shutil.rmtree(tmp, ignore_errors=True)
+        sys.exit(1)
+
+    if not args.json:
+        print(f"正在并发体检 {len(tasks)} 个节点（不动你当前的 Clash 连接，也不消耗 AI 配额）...\n", flush=True)
+
+    cfg = {
+        "mode": "rule",
+        "log-level": "silent",
+        "ipv6": False,
+        "allow-lan": False,
+        "dns": build_probe_dns(sub_datas, iface_suffix),
+        "proxies": proxies,
+        "listeners": listeners,
+        "rules": ["MATCH,DIRECT"],
+    }
+    if phys_iface:
+        cfg["interface-name"] = phys_iface
+
+    # Valid JSON is valid YAML 1.2; Mihomo reads it directly with zero PyYAML dependency
+    cfg_path = tmp / "config.yaml"
+    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+    proc = subprocess.Popen([args.mihomo, "-d", str(tmp), "-f", str(cfg_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(2.2)
+
+    try:
+        with ThreadPoolExecutor(max_workers=12) as ex:
+            rows = list(ex.map(probe_node, tasks))
+
+        rank = {"green": 0, "yellow": 1, "red": 2}
+        rows.sort(key=lambda r: (r["subscription"], rank.get(r["status"], 9), r["tls_ms"] if r["tls_ms"] is not None else 999999))
+
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+        else:
+            print(f"{'订阅':<10} | {'节点名称':<30} | {'CF':<4} | {'Google判定':<14} | {'延迟':<7} | {'结论'}")
+            print("-" * 94)
+            for r in rows:
+                delay_s = f"{r['tls_ms']}ms" if r["tls_ms"] is not None else "-"
+                print(f"{r['subscription'][:10]:<10} | {r['name'][:30]:<30} | {r['cf_loc']:<4} | {r['google_country'][:14]:<14} | {delay_s:<7} | {r['verdict']}")
+            print("\n提示：优先在 Clash 规则模式下的「🤖 Antigravity & AI」里选 🟢 干净推荐 节点，或选「🛡️ Cloudflare WARP (美区免费洗白)」。")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            proc.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

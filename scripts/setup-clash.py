@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""
+setup-clash.py: 零第三方依赖的 Clash Verge Rev 全局脚本生成器
+功能：
+  1. 在用户本机免费向 Cloudflare 官方 API 申请一份个人独享 WARP WireGuard 凭证（自动持久化复用，绝不共享他人私钥）
+  2. 可选接收 agy-check 体检结果，将当前订阅的干净节点自动置顶、将已知禁区节点排除出自动容灾池
+  3. 生成全局 profiles/Script.js：
+     - 阶段一（默认）：「🤖 Antigravity & AI」+「⚡ AI 自动优选(防断)」+「🚀 WARP 前置跳板(美区优先)」+ 国内办公直连
+     - 阶段二（按用户确认开启 --enable-social）：国内社媒（B站/小红书/抖音/公众号/微博，可定制）直接跟随当前订阅主选择组
+"""
+import argparse
+import base64
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import time
+
+DEFAULT_CLASH_DIR = pathlib.Path.home() / "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev"
+DEFAULT_STATE_DIR = pathlib.Path.home() / ".agy-region-unblock"
+
+SOCIAL_RULE_MAP = {
+    "bilibili": [
+        "DOMAIN-SUFFIX,bilibili.com,{TARGET}",
+        "DOMAIN-SUFFIX,biliapi.net,{TARGET}",
+        "DOMAIN-SUFFIX,biliapi.com,{TARGET}",
+        "DOMAIN-SUFFIX,bilivideo.com,{TARGET}",
+        "DOMAIN-SUFFIX,hdslb.com,{TARGET}",
+    ],
+    "xiaohongshu": [
+        "DOMAIN-SUFFIX,xiaohongshu.com,{TARGET}",
+        "DOMAIN-SUFFIX,xhscdn.com,{TARGET}",
+        "DOMAIN-SUFFIX,xhslink.com,{TARGET}",
+    ],
+    "douyin": [
+        "DOMAIN-SUFFIX,douyin.com,{TARGET}",
+        "DOMAIN-SUFFIX,iesdouyin.com,{TARGET}",
+        "DOMAIN-SUFFIX,douyinvod.com,{TARGET}",
+        "DOMAIN-SUFFIX,douyinpic.com,{TARGET}",
+        "DOMAIN-SUFFIX,douyincdn.com,{TARGET}",
+        "DOMAIN-SUFFIX,amemv.com,{TARGET}",
+    ],
+    "wechat_mp": [
+        "DOMAIN,mp.weixin.qq.com,{TARGET}",
+        "DOMAIN,channels.weixin.qq.com,{TARGET}",
+        "DOMAIN,res.wx.qq.com,{TARGET}",
+    ],
+    "weibo": [
+        "DOMAIN-SUFFIX,weibo.com,{TARGET}",
+        "DOMAIN-SUFFIX,weibo.cn,{TARGET}",
+        "DOMAIN-SUFFIX,weibocdn.com,{TARGET}",
+        "DOMAIN-SUFFIX,sinaimg.cn,{TARGET}",
+    ],
+}
+
+
+def get_or_register_warp(state_dir: pathlib.Path, proxy_url: str, skip_warp: bool):
+    if skip_warp:
+        return None
+    cred_path = state_dir / "warp_cred.json"
+    if cred_path.exists():
+        try:
+            data = json.loads(cred_path.read_text(encoding="utf-8"))
+            if all(k in data for k in ("private_key", "public_key", "v4", "v6", "reserved")):
+                print(f"[setup-clash] 复用本机已保存的个人 WARP 凭证: {cred_path}")
+                return data
+        except Exception:
+            pass
+
+    print("[setup-clash] 正在本机免费申请属于你个人的 Cloudflare WARP 凭证...")
+    priv_der = subprocess.check_output(["openssl", "genpkey", "-algorithm", "X25519", "-outform", "DER"])
+    priv_raw = priv_der[-32:]
+    pub_der = subprocess.check_output(["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"], input=priv_der)
+    pub_raw = pub_der[-32:]
+
+    priv_b64 = base64.b64encode(priv_raw).decode()
+    pub_b64 = base64.b64encode(pub_raw).decode()
+
+    payload = json.dumps({
+        "key": pub_b64,
+        "install_id": "",
+        "fcm_token": "",
+        "tos": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+        "model": "PC",
+        "serial_number": "",
+        "locale": "en_US",
+    })
+
+    curl_cmd = [
+        "curl", "-sS", "--max-time", "15",
+        "-X", "POST", "https://api.cloudflareclient.com/v0a2158/reg",
+        "-H", "User-Agent: okhttp/3.12.1",
+        "-H", "CF-Client-Version: a-6.11-2223",
+        "-H", "Content-Type: application/json; charset=UTF-8",
+        "-d", payload,
+    ]
+    if proxy_url:
+        curl_cmd[3:3] = ["-x", proxy_url]
+
+    res = subprocess.run(curl_cmd, capture_output=True, text=True)
+    if res.returncode != 0 or not res.stdout.strip().startswith("{"):
+        print(f"[setup-clash] 警告: Cloudflare WARP 申请失败（将仅启用干净节点容灾，不含 WARP 兜底）: {res.stderr.strip()[:120]}", file=sys.stderr)
+        return None
+
+    reg = json.loads(res.stdout)
+    cfg = reg["config"]
+    peer = cfg["peers"][0]
+    addrs = cfg["interface"]["addresses"]
+    cid_b64 = cfg.get("client_id", "")
+    reserved = list(base64.b64decode(cid_b64)) if cid_b64 else [0, 0, 0]
+
+    cred = {
+        "private_key": priv_b64,
+        "public_key": peer["public_key"],
+        "v4": addrs["v4"],
+        "v6": addrs["v6"],
+        "reserved": reserved,
+    }
+    state_dir.mkdir(parents=True, exist_ok=True)
+    cred_path.write_text(json.dumps(cred, indent=2), encoding="utf-8")
+    os.chmod(cred_path, 0o600)
+    print(f"[setup-clash] 个人免费 WARP 凭证申请成功并已加密保存（chmod 600）")
+    return cred
+
+
+def render_script_js(warp_cred, clean_nodes, dirty_nodes, social_platforms):
+    warp_json = json.dumps(warp_cred, ensure_ascii=False) if warp_cred else "null"
+    clean_json = json.dumps(clean_nodes, ensure_ascii=False, indent=4)
+    dirty_json = json.dumps(dirty_nodes, ensure_ascii=False, indent=4)
+
+    social_rules = []
+    for plat in social_platforms:
+        social_rules.extend(SOCIAL_RULE_MAP.get(plat, []))
+    social_rules_json = json.dumps(social_rules, ensure_ascii=False, indent=4)
+    bilibili_direct = "false" if "bilibili" in social_platforms else "true"
+
+    return f"""// Generated by agy-region-unblock (Global Profile Enhancement Script for Clash Verge Rev)
+// 自动适配当前订阅及未来更换的任何新订阅：
+// 1. 「🤖 Antigravity & AI」：接管 Antigravity / Google / OpenAI(Codex) / Anthropic(Claude)
+// 2. 「⚡ AI 自动优选(防断)」：自动容灾切换干净节点，并用美区免费 WARP 兜底
+// 3. 「🚀 WARP 前置跳板(美区优先)」：把当前订阅美国节点优先作为 WARP 跳板，避开亚洲送中池
+// 4. 国内办公域名（飞书/阿里云）直连省流量；可选国内社媒跟随主选择组
+
+function main(config, profileName) {{
+  if (!config || !Array.isArray(config.proxies) || config.proxies.length === 0) {{
+    return config;
+  }}
+
+  const GROUP_MAIN = "🤖 Antigravity & AI";
+  const GROUP_FALLBACK = "⚡ AI 自动优选(防断)";
+  const GROUP_WARP_RELAY = "🚀 WARP 前置跳板(美区优先)";
+  const NODE_WARP = "🛡️ Cloudflare WARP (美区免费洗白)";
+  const WARP_CRED = {warp_json};
+  const VERIFIED_CLEAN = {clean_json};
+  const KNOWN_DIRTY = new Set({dirty_json});
+  const SOCIAL_RULE_TEMPLATES = {social_rules_json};
+  const BILIBILI_DIRECT = {bilibili_direct};
+
+  const allNames = config.proxies
+    .map((p) => (p && typeof p.name === "string" ? p.name : ""))
+    .filter((n) => n && n !== NODE_WARP);
+
+  if (allNames.length === 0) {{
+    return config;
+  }}
+
+  const isInfoNode = (n) =>
+    /剩余流量|距离下次|套餐到期|官网|到期|重置|流量|过期|客服|群组|通知|公告|Expire|Traffic/i.test(n);
+  const isHK = (n) => /\\bHK\\b|香港|Hong\\s*Kong/i.test(n);
+  const isUS = (n) => /\\bUS\\b|美国|美國|United\\s*States|洛杉矶|硅谷|圣何塞|西雅图/i.test(n);
+  const isPreferredRegion = (n) =>
+    !isHK(n) &&
+    /\\b(TW|SG|JP|US)\\b|台湾|台灣|新加坡|狮城|日本|美国|美國|Taiwan|Singapore|Japan|United\\s*States/i.test(n);
+
+  const realNodes = allNames.filter((n) => !isInfoNode(n));
+  const uniqueList = (arr) => {{
+    const out = [];
+    const seen = new Set();
+    for (const x of arr) {{
+      if (x && !seen.has(x)) {{
+        seen.add(x);
+        out.push(x);
+      }}
+    }}
+    return out;
+  }};
+
+  const usNodes = realNodes.filter((n) => isUS(n));
+  const nonHkNodes = realNodes.filter((n) => !isHK(n));
+  const warpRelayList = uniqueList([...usNodes, ...nonHkNodes, ...realNodes]);
+
+  // 注入个人免费 Cloudflare WARP 链式落地节点（如有）
+  config.proxies = config.proxies.filter((p) => p && p.name !== NODE_WARP);
+  const hasWarp = Boolean(WARP_CRED && WARP_CRED.private_key);
+  if (hasWarp) {{
+    config.proxies.push({{
+      name: NODE_WARP,
+      type: "wireguard",
+      server: "162.159.192.1",
+      port: 2408,
+      ip: WARP_CRED.v4,
+      ipv6: WARP_CRED.v6,
+      "private-key": WARP_CRED.private_key,
+      "public-key": WARP_CRED.public_key,
+      udp: true,
+      reserved: WARP_CRED.reserved,
+      mtu: 1280,
+      "remote-dns-resolve": true,
+      dns: ["1.1.1.1", "8.8.8.8"],
+      "dialer-proxy": GROUP_WARP_RELAY,
+    }});
+  }}
+
+  // 自动容灾池：优先体检绿灯节点 > 非香港美/日/台/新候选 > 美区免费 WARP 兜底
+  const matchedVerified = VERIFIED_CLEAN.filter((n) => realNodes.includes(n));
+  let fallbackNodes;
+  if (matchedVerified.length > 0) {{
+    fallbackNodes = uniqueList([...matchedVerified, ...(hasWarp ? [NODE_WARP] : [])]);
+  }} else {{
+    const candidates = uniqueList([
+      ...usNodes.filter((n) => !KNOWN_DIRTY.has(n)),
+      ...realNodes.filter((n) => isPreferredRegion(n) && !KNOWN_DIRTY.has(n)),
+      ...(hasWarp ? [NODE_WARP] : []),
+    ]);
+    fallbackNodes = candidates.length > 0 ? candidates : uniqueList([...(hasWarp ? [NODE_WARP] : []), ...realNodes]);
+  }}
+
+  const mainProxies = uniqueList([
+    GROUP_FALLBACK,
+    ...(hasWarp ? [NODE_WARP] : []),
+    ...matchedVerified,
+    ...realNodes.filter((n) => isPreferredRegion(n) && !KNOWN_DIRTY.has(n)),
+    ...realNodes,
+  ]);
+
+  const managedGroups = new Set([GROUP_MAIN, GROUP_FALLBACK, GROUP_WARP_RELAY]);
+  const baseGroups = Array.isArray(config["proxy-groups"])
+    ? config["proxy-groups"].filter((g) => g && !managedGroups.has(g.name))
+    : [];
+
+  // 自动识别当前订阅的主选择组（用于可选社媒跟随）
+  const primaryGroupObj =
+    baseGroups.find(
+      (g) => g.type === "select" && /^(Proxies|Proxy|节点选择|代理选择|手动切换)$/i.test(g.name)
+    ) ||
+    baseGroups.find(
+      (g) =>
+        g.type === "select" &&
+        !/Direct|Final|直连|漏网|广告|Reject|Apple|Microsoft|Bilibili/i.test(g.name)
+    );
+  const socialTarget = primaryGroupObj ? primaryGroupObj.name : GROUP_MAIN;
+
+  const newGroups = [
+    {{
+      name: GROUP_MAIN,
+      type: "select",
+      proxies: mainProxies,
+    }},
+    {{
+      name: GROUP_FALLBACK,
+      type: "fallback",
+      url: "https://www.gstatic.com/generate_204",
+      interval: 180,
+      proxies: fallbackNodes,
+    }},
+  ];
+  if (hasWarp) {{
+    newGroups.push({{
+      name: GROUP_WARP_RELAY,
+      type: "select",
+      proxies: warpRelayList,
+    }});
+  }}
+
+  config["proxy-groups"] = [...newGroups, ...baseGroups];
+
+  const socialRules = SOCIAL_RULE_TEMPLATES.map((tpl) => tpl.replace("{{TARGET}}", socialTarget));
+
+  const prependRules = [
+    // 国内办公直连省流量
+    "DOMAIN-SUFFIX,feishu.cn,DIRECT",
+    "DOMAIN-SUFFIX,larksuite.com,DIRECT",
+    "DOMAIN-SUFFIX,aliyuncs.com,DIRECT",
+    "DOMAIN-SUFFIX,aliyun.com,DIRECT",
+    ...(BILIBILI_DIRECT ? ["DOMAIN-SUFFIX,bilibili.com,DIRECT", "DOMAIN-SUFFIX,bilivideo.com,DIRECT"] : []),
+
+    // 可选：国内社媒跟随主选择组（仅在阶段二用户确认开启后注入）
+    ...socialRules,
+
+    // Antigravity & Google AI 核心域名
+    `DOMAIN-SUFFIX,antigravity.google,${{GROUP_MAIN}}`,
+    `DOMAIN,daily-cloudcode-pa.googleapis.com,${{GROUP_MAIN}}`,
+    `DOMAIN,cloudcode-pa.googleapis.com,${{GROUP_MAIN}}`,
+    `DOMAIN,aicode.googleapis.com,${{GROUP_MAIN}}`,
+    `DOMAIN,generativelanguage.googleapis.com,${{GROUP_MAIN}}`,
+    `DOMAIN-SUFFIX,googleapis.com,${{GROUP_MAIN}}`,
+    `DOMAIN-SUFFIX,gstatic.com,${{GROUP_MAIN}}`,
+    `DOMAIN-SUFFIX,google.com,${{GROUP_MAIN}}`,
+    `DOMAIN-SUFFIX,googleusercontent.com,${{GROUP_MAIN}}`,
+    `DOMAIN-SUFFIX,gvt1.com,${{GROUP_MAIN}}`,
+    `DOMAIN-SUFFIX,gvt2.com,${{GROUP_MAIN}}`,
+
+    // OpenAI / Codex / ChatGPT
+    `DOMAIN-SUFFIX,openai.com,${{GROUP_MAIN}}`,
+    `DOMAIN-SUFFIX,chatgpt.com,${{GROUP_MAIN}}`,
+    `DOMAIN-SUFFIX,oaistatic.com,${{GROUP_MAIN}}`,
+    `DOMAIN-SUFFIX,oaiusercontent.com,${{GROUP_MAIN}}`,
+
+    // Anthropic / Claude
+    `DOMAIN-SUFFIX,anthropic.com,${{GROUP_MAIN}}`,
+    `DOMAIN-SUFFIX,claude.ai,${{GROUP_MAIN}}`,
+    `DOMAIN-SUFFIX,claude.com,${{GROUP_MAIN}}`,
+  ];
+
+  const existingRules = Array.isArray(config.rules) ? config.rules : [];
+  const prependSet = new Set(prependRules);
+  config.rules = [
+    ...prependRules,
+    ...existingRules.filter((r) => !prependSet.has(r)),
+  ];
+
+  return config;
+}}
+"""
+
+
+def main():
+    ap = argparse.ArgumentParser(description="生成 Clash Verge Rev 全局扩展脚本 Script.js")
+    ap.add_argument("--clash-dir", default=str(DEFAULT_CLASH_DIR), help="Clash Verge Rev 数据目录")
+    ap.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR), help="备份与个人状态保存目录")
+    ap.add_argument("--proxy", default="http://127.0.0.1:7897", help="注册 WARP 时使用的本地代理 URL")
+    ap.add_argument("--probe-json", default="", help="agy-check --json 输出文件路径，用于自动置顶干净节点")
+    ap.add_argument("--skip-warp", action="store_true", help="跳过 Cloudflare WARP 申请")
+    ap.add_argument("--enable-social", action="store_true", help="阶段二：开启国内社媒跟随当前订阅主节点")
+    ap.add_argument("--disable-social", action="store_true", help="关闭国内社媒跟随（恢复默认直连省流量）")
+    ap.add_argument(
+        "--platforms",
+        default="bilibili,xiaohongshu,douyin,wechat_mp,weibo",
+        help="要跟随代理节点的社媒列表（逗号分隔: bilibili,xiaohongshu,douyin,wechat_mp,weibo）",
+    )
+    args = ap.parse_args()
+
+    clash_dir = pathlib.Path(args.clash_dir).expanduser()
+    state_dir = pathlib.Path(args.state_dir).expanduser()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    backup_dir = state_dir / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+
+    profiles_dir = clash_dir / "profiles"
+    if not profiles_dir.exists():
+        print(f"未找到 Clash Verge Rev 配置目录: {profiles_dir}\n请先安装并打开一次 Clash Verge Rev。", file=sys.stderr)
+        sys.exit(1)
+
+    state_file = state_dir / "config_state.json"
+    saved_state = {}
+    if state_file.exists():
+        try:
+            saved_state = json.loads(state_file.read_text(encoding="utf-8"))
+        except Exception:
+            saved_state = {}
+
+    clean_nodes = saved_state.get("clean_nodes", [])
+    dirty_nodes = saved_state.get("dirty_nodes", [])
+
+    if args.probe_json and pathlib.Path(args.probe_json).exists():
+        rows = json.loads(pathlib.Path(args.probe_json).read_text(encoding="utf-8"))
+        clean_nodes = [r["name"] for r in rows if r.get("status") == "green"]
+        dirty_nodes = [r["name"] for r in rows if r.get("status") == "red"]
+
+    if args.enable_social:
+        social_platforms = [p.strip() for p in args.platforms.split(",") if p.strip() in SOCIAL_RULE_MAP]
+    elif args.disable_social:
+        social_platforms = []
+    else:
+        social_platforms = saved_state.get("social_platforms", [])
+
+    warp_cred = get_or_register_warp(state_dir, args.proxy, args.skip_warp)
+
+    script_path = profiles_dir / "Script.js"
+    if script_path.exists() and not (backup_dir / "Script.js.orig").exists():
+        shutil.copy2(script_path, backup_dir / "Script.js.orig")
+
+    js_content = render_script_js(warp_cred, clean_nodes, dirty_nodes, social_platforms)
+    script_path.write_text(js_content, encoding="utf-8")
+    os.chmod(script_path, 0o600)
+
+    state_file.write_text(
+        json.dumps(
+            {"clean_nodes": clean_nodes, "dirty_nodes": dirty_nodes, "social_platforms": social_platforms},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    print(f"[setup-clash] 已写入全局脚本: {script_path} (权限 600)")
+    print(f"[setup-clash] 干净节点数: {len(clean_nodes)} | 排除禁区数: {len(dirty_nodes)} | WARP洗白: {'已启用' if warp_cred else '未启用'} | 社媒跟随: {', '.join(social_platforms) if social_platforms else '未开启(直连省流量)'}")
+
+
+if __name__ == "__main__":
+    main()

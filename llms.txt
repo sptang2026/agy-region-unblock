@@ -1,0 +1,12 @@
+# agy-region-unblock
+
+> Fix Google Antigravity 2.0 / CLI (`agy`) region errors (`LOCATION_NOT_ELIGIBLE`, `User location is not supported for the API use`, `Agent execution terminated due to error`) and enable No-TUN mode on macOS + Clash Verge Rev.
+
+## Key Files
+- [README.md](./README.md): Full user guide, symptoms table, one-line install, AI Agent prompt, and FAQ.
+- [AGENTS.md](./AGENTS.md): Standard two-stage SOP for local AI coding agents (Antigravity, Claude Code, Codex, Cursor, WorkBuddy, Trae, Cline, Kiro).
+- [setup.sh](./setup.sh): Interactive macOS one-line installer (Stage 1 core fix + Stage 2 optional social media routing).
+- [uninstall.sh](./uninstall.sh): One-click clean rollback and backup restoration.
+- [scripts/install-env.sh](./scripts/install-env.sh): Auto-detects local Clash port and configures No-TUN proxy env vars for shell, macOS LaunchAgent (GUI), and Antigravity IDE.
+- [scripts/setup-clash.py](./scripts/setup-clash.py): Zero-dependency Python script that registers a personal free Cloudflare WARP WireGuard credential locally and generates Clash Verge Rev global `Script.js`.
+- [scripts/agy-check](./scripts/agy-check): Zero-dependency concurrent proxy node auditor that detects China/Iran/Hong Kong misclassified exit IPs without consuming AI quota.
