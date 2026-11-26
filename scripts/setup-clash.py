@@ -144,7 +144,17 @@ def render_script_js(warp_cred, clean_nodes, dirty_nodes, social_platforms):
 // 4. 国内办公域名（飞书/阿里云）直连省流量；可选国内社媒跟随主选择组
 
 function main(config, profileName) {{
-  if (!config || !Array.isArray(config.proxies) || config.proxies.length === 0) {{
+  if (!config || typeof config !== "object") {{
+    return config;
+  }}
+
+  const rawProxies = Array.isArray(config.proxies) ? config.proxies : [];
+  const providerNames =
+    config["proxy-providers"] && typeof config["proxy-providers"] === "object"
+      ? Object.keys(config["proxy-providers"]).filter(Boolean)
+      : [];
+
+  if (rawProxies.length === 0 && providerNames.length === 0) {{
     return config;
   }}
 
@@ -158,23 +168,24 @@ function main(config, profileName) {{
   const SOCIAL_RULE_TEMPLATES = {social_rules_json};
   const BILIBILI_DIRECT = {bilibili_direct};
 
-  const allNames = config.proxies
+  const allNames = rawProxies
     .map((p) => (p && typeof p.name === "string" ? p.name : ""))
     .filter((n) => n && n !== NODE_WARP);
 
-  if (allNames.length === 0) {{
+  const isInfoNode = (n) =>
+    /剩余流量|距离下次|套餐到期|官网|网址|更新|订阅|到期|重置|流量|过期|客服|群组|通知|公告|Expire|Traffic|Reset|Website/i.test(n);
+  const isHK = (n) => /\\bHK\\b|🇭🇰|香港|Hong\\s*Kong/i.test(n);
+  const isUS = (n) =>
+    /\\bUS\\b|🇺🇸|美国|美國|United\\s*States|洛杉矶|硅谷|圣何塞|西雅图|纽约|达拉斯|芝加哥|凤凰城/i.test(n);
+  const isPreferredRegion = (n) =>
+    !isHK(n) &&
+    /\\b(TW|SG|JP|US|UK|GB|DE|CA|AU)\\b|🇹🇼|🇸🇬|🇯🇵|🇺🇸|🇬🇧|🇩🇪|🇨🇦|🇦🇺|台湾|台灣|新加坡|狮城|獅城|日本|美国|美國|英国|英國|德国|德國|加拿大|澳大利亚|澳洲|Taiwan|Singapore|Japan|United\\s*States|United\\s*Kingdom|Germany|Canada|Australia/i.test(n);
+
+  const realNodes = allNames.filter((n) => !isInfoNode(n));
+  if (realNodes.length === 0 && providerNames.length === 0) {{
     return config;
   }}
 
-  const isInfoNode = (n) =>
-    /剩余流量|距离下次|套餐到期|官网|到期|重置|流量|过期|客服|群组|通知|公告|Expire|Traffic/i.test(n);
-  const isHK = (n) => /\\bHK\\b|香港|Hong\\s*Kong/i.test(n);
-  const isUS = (n) => /\\bUS\\b|美国|美國|United\\s*States|洛杉矶|硅谷|圣何塞|西雅图/i.test(n);
-  const isPreferredRegion = (n) =>
-    !isHK(n) &&
-    /\\b(TW|SG|JP|US)\\b|台湾|台灣|新加坡|狮城|日本|美国|美國|Taiwan|Singapore|Japan|United\\s*States/i.test(n);
-
-  const realNodes = allNames.filter((n) => !isInfoNode(n));
   const uniqueList = (arr) => {{
     const out = [];
     const seen = new Set();
@@ -187,12 +198,10 @@ function main(config, profileName) {{
     return out;
   }};
 
-  const usNodes = realNodes.filter((n) => isUS(n));
-  const nonHkNodes = realNodes.filter((n) => !isHK(n));
-  const warpRelayList = uniqueList([...usNodes, ...nonHkNodes, ...realNodes]);
+  const escapeRe2 = (s) => s.replace(/[.*+?^${{}}()|[\\]\\\\]/g, "\\\\$&");
 
   // 注入个人免费 Cloudflare WARP 链式落地节点（如有）
-  config.proxies = config.proxies.filter((p) => p && p.name !== NODE_WARP);
+  config.proxies = rawProxies.filter((p) => p && p.name !== NODE_WARP);
   const hasWarp = Boolean(WARP_CRED && WARP_CRED.private_key);
   if (hasWarp) {{
     config.proxies.push({{
@@ -213,37 +222,18 @@ function main(config, profileName) {{
     }});
   }}
 
-  // 自动容灾池：优先体检绿灯节点 > 非香港美/日/台/新候选 > 美区免费 WARP 兜底
-  const matchedVerified = VERIFIED_CLEAN.filter((n) => realNodes.includes(n));
-  let fallbackNodes;
-  if (matchedVerified.length > 0) {{
-    fallbackNodes = uniqueList([...matchedVerified, ...(hasWarp ? [NODE_WARP] : [])]);
-  }} else {{
-    const candidates = uniqueList([
-      ...usNodes.filter((n) => !KNOWN_DIRTY.has(n)),
-      ...realNodes.filter((n) => isPreferredRegion(n) && !KNOWN_DIRTY.has(n)),
-      ...(hasWarp ? [NODE_WARP] : []),
-    ]);
-    fallbackNodes = candidates.length > 0 ? candidates : uniqueList([...(hasWarp ? [NODE_WARP] : []), ...realNodes]);
-  }}
-
-  const mainProxies = uniqueList([
-    GROUP_FALLBACK,
-    ...(hasWarp ? [NODE_WARP] : []),
-    ...matchedVerified,
-    ...realNodes.filter((n) => isPreferredRegion(n) && !KNOWN_DIRTY.has(n)),
-    ...realNodes,
-  ]);
-
   const managedGroups = new Set([GROUP_MAIN, GROUP_FALLBACK, GROUP_WARP_RELAY]);
   const baseGroups = Array.isArray(config["proxy-groups"])
     ? config["proxy-groups"].filter((g) => g && !managedGroups.has(g.name))
     : [];
 
-  // 自动识别当前订阅的主选择组（用于可选社媒跟随）
+  // 自动识别当前订阅的主选择组（兼容带 emoji 前缀的机场模板，用于可选社媒跟随）
   const primaryGroupObj =
     baseGroups.find(
-      (g) => g.type === "select" && /^(Proxies|Proxy|节点选择|代理选择|手动切换)$/i.test(g.name)
+      (g) =>
+        g.type === "select" &&
+        /(Proxies|Proxy|节点选择|代理选择|手动切换|手动选择|选择节点)/i.test(g.name) &&
+        !/Direct|Final|直连|漏网|广告|Reject|Apple|Microsoft|Bilibili|流媒体|Netflix|YouTube|Telegram|OpenAI|ChatGPT|Google|AI/i.test(g.name)
     ) ||
     baseGroups.find(
       (g) =>
@@ -252,26 +242,91 @@ function main(config, profileName) {{
     );
   const socialTarget = primaryGroupObj ? primaryGroupObj.name : GROUP_MAIN;
 
-  const newGroups = [
-    {{
+  const newGroups = [];
+
+  if (realNodes.length > 0) {{
+    // 标准模式：节点直接定义在 config.proxies 中，支持精准排序与体检置顶
+    const usNodes = realNodes.filter((n) => isUS(n));
+    const nonHkNodes = realNodes.filter((n) => !isHK(n));
+    const warpRelayList = uniqueList([...usNodes, ...nonHkNodes, ...realNodes]);
+
+    const matchedVerified = VERIFIED_CLEAN.filter((n) => realNodes.includes(n));
+    let fallbackNodes;
+    if (matchedVerified.length > 0) {{
+      fallbackNodes = uniqueList([...matchedVerified, ...(hasWarp ? [NODE_WARP] : [])]);
+    }} else {{
+      const candidates = uniqueList([
+        ...usNodes.filter((n) => !KNOWN_DIRTY.has(n)),
+        ...realNodes.filter((n) => isPreferredRegion(n) && !KNOWN_DIRTY.has(n)),
+        ...(hasWarp ? [NODE_WARP] : []),
+      ]);
+      fallbackNodes = candidates.length > 0 ? candidates : uniqueList([...(hasWarp ? [NODE_WARP] : []), ...realNodes]);
+    }}
+
+    const mainProxies = uniqueList([
+      GROUP_FALLBACK,
+      ...(hasWarp ? [NODE_WARP] : []),
+      ...matchedVerified,
+      ...realNodes.filter((n) => isPreferredRegion(n) && !KNOWN_DIRTY.has(n)),
+      ...realNodes,
+    ]);
+
+    newGroups.push(
+      {{
+        name: GROUP_MAIN,
+        type: "select",
+        proxies: mainProxies,
+      }},
+      {{
+        name: GROUP_FALLBACK,
+        type: "fallback",
+        url: "https://www.gstatic.com/generate_204",
+        interval: 180,
+        proxies: fallbackNodes,
+      }}
+    );
+    if (hasWarp) {{
+      newGroups.push({{
+        name: GROUP_WARP_RELAY,
+        type: "select",
+        proxies: warpRelayList,
+      }});
+    }}
+  }} else {{
+    // proxy-providers 兼容模式：节点通过外部节点集加载，使用 Mihomo 原生 use + exclude-filter
+    const infoPattern = "剩余流量|距离下次|套餐到期|官网|网址|更新|订阅|到期|重置|流量|过期|客服|群组|通知|公告|Expire|Traffic|Reset|Website";
+    const hkPattern = "\\\\bHK\\\\b|🇭🇰|香港|Hong\\\\s*Kong";
+    const dirtyParts = Array.from(KNOWN_DIRTY).map(escapeRe2);
+    const excludeParts = [infoPattern, hkPattern, ...dirtyParts];
+    const fallbackExclude = `(?i)(${{excludeParts.join("|")}})`;
+
+    const mainGroup = {{
       name: GROUP_MAIN,
       type: "select",
-      proxies: mainProxies,
-    }},
-    {{
+      proxies: uniqueList([GROUP_FALLBACK, ...(hasWarp ? [NODE_WARP] : [])]),
+      use: providerNames,
+    }};
+    const fallbackGroup = {{
       name: GROUP_FALLBACK,
       type: "fallback",
       url: "https://www.gstatic.com/generate_204",
       interval: 180,
-      proxies: fallbackNodes,
-    }},
-  ];
-  if (hasWarp) {{
-    newGroups.push({{
-      name: GROUP_WARP_RELAY,
-      type: "select",
-      proxies: warpRelayList,
-    }});
+      use: providerNames,
+    }};
+    if (hasWarp) {{
+      fallbackGroup.proxies = [NODE_WARP];
+      fallbackGroup["exclude-filter"] = fallbackExclude;
+    }}
+
+    newGroups.push(mainGroup, fallbackGroup);
+    if (hasWarp) {{
+      newGroups.push({{
+        name: GROUP_WARP_RELAY,
+        type: "select",
+        use: providerNames,
+        "exclude-filter": `(?i)(${{infoPattern}})`,
+      }});
+    }}
   }}
 
   config["proxy-groups"] = [...newGroups, ...baseGroups];

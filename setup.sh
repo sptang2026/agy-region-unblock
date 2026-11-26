@@ -57,8 +57,29 @@ PY
 fi
 
 # 4. 检测端口并生成阶段一 Clash 全局脚本（默认社媒直连最省流量）
-PORT="$(scutil --proxy 2>/dev/null | awk '/HTTPPort/ {print $3; exit}' || true)"
-PORT="${PORT:-7897}"
+detect_port() {
+  local sc_out sc_en sc_p v_p c_p
+  sc_out="$(scutil --proxy 2>/dev/null || true)"
+  sc_en="$(printf '%s\n' "$sc_out" | awk '/HTTPEnable/ {print $3; exit}')"
+  sc_p="$(printf '%s\n' "$sc_out" | awk '/HTTPPort/ {print $3; exit}')"
+  if [[ "$sc_en" == "1" ]] && [[ "$sc_p" =~ ^[0-9]+$ ]] && [[ "$sc_p" -gt 0 ]]; then
+    echo "$sc_p"; return 0
+  fi
+  if [[ -f "$CLASH_DIR/verge.yaml" ]]; then
+    v_p="$(awk -F: '/^[[:space:]]*verge_mixed_port[[:space:]]*:/ {gsub(/[[:space:]]/, "", $2); print $2; exit}' "$CLASH_DIR/verge.yaml")"
+    if [[ "$v_p" =~ ^[0-9]+$ ]] && [[ "$v_p" -gt 0 ]]; then
+      echo "$v_p"; return 0
+    fi
+  fi
+  if [[ -f "$CLASH_DIR/config.yaml" ]]; then
+    c_p="$(awk -F: '/^[[:space:]]*mixed-port[[:space:]]*:/ {gsub(/[[:space:]]/, "", $2); print $2; exit}' "$CLASH_DIR/config.yaml")"
+    if [[ "$c_p" =~ ^[0-9]+$ ]] && [[ "$c_p" -gt 0 ]]; then
+      echo "$c_p"; return 0
+    fi
+  fi
+  echo "7897"
+}
+PORT="$(detect_port)"
 python3 "$REPO_DIR/scripts/setup-clash.py" --proxy "http://127.0.0.1:${PORT}" --disable-social "${PROBE_ARG[@]}"
 
 echo ""

@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 DEFAULT_CLASH_DIR = pathlib.Path.home() / "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev"
 DEFAULT_MIHOMO = "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo"
-INFO_RE = re.compile(r"剩余流量|距离下次|套餐到期|官网|到期|重置|流量|过期|客服|群组|通知|公告|Expire|Traffic", re.I)
+INFO_RE = re.compile(r"剩余流量|距离下次|套餐到期|官网|网址|更新|订阅|到期|重置|流量|过期|客服|群组|通知|公告|Expire|Traffic|Reset|Website", re.I)
 BAD_COUNTRIES = {"China", "Iran", "Hong Kong", "Russia", "North Korea", "Syria", "Cuba", "Belarus"}
 
 
@@ -77,7 +77,7 @@ def load_subscriptions(clash_dir: pathlib.Path, scan_all: bool):
     current_uid = py.get("current")
     targets = []
     for it in py.get("items", []) or []:
-        if not isinstance(it, dict) or it.get("type") != "remote":
+        if not isinstance(it, dict) or it.get("type") not in ("remote", "local"):
             continue
         if scan_all or it.get("uid") == current_uid:
             fname = it.get("file")
@@ -87,6 +87,44 @@ def load_subscriptions(clash_dir: pathlib.Path, scan_all: bool):
             if pf.exists():
                 targets.append((str(it.get("name") or it.get("uid")), pf))
     return targets
+
+
+def collect_profile_proxies(clash_dir: pathlib.Path, data: dict):
+    """Extract proxies from both inline `proxies` and cached `proxy-providers` YAML files."""
+    collected = []
+    for p in data.get("proxies", []) or []:
+        if isinstance(p, dict):
+            collected.append(p)
+
+    providers = data.get("proxy-providers")
+    if isinstance(providers, dict):
+        for pcfg in providers.values():
+            if not isinstance(pcfg, dict):
+                continue
+            raw_path = pcfg.get("path")
+            if not raw_path or not isinstance(raw_path, str):
+                continue
+            cand_paths = []
+            p_obj = pathlib.Path(raw_path).expanduser()
+            if p_obj.is_absolute():
+                cand_paths.append(p_obj)
+            else:
+                rel = raw_path[2:] if raw_path.startswith("./") else raw_path
+                cand_paths.append(clash_dir / rel)
+                cand_paths.append(clash_dir / "profiles" / rel)
+            for cand in cand_paths:
+                if cand.is_file():
+                    try:
+                        pdata = parse_yaml(cand.read_text(encoding="utf-8", errors="ignore"))
+                        if isinstance(pdata, dict):
+                            for p in pdata.get("proxies", []) or []:
+                                if isinstance(p, dict):
+                                    collected.append(p)
+                    except Exception:
+                        pass
+                    break
+
+    return collected
 
 
 def build_probe_dns(sub_data_list, iface_suffix: str):
@@ -178,7 +216,7 @@ def main():
 
     subs = load_subscriptions(clash_dir, args.all)
     if not subs:
-        print(f"未在 {clash_dir} 找到任何 Clash Verge 远程订阅。", file=sys.stderr)
+        print(f"未在 {clash_dir} 找到任何可用的 Clash Verge 订阅或本地配置。", file=sys.stderr)
         sys.exit(1)
 
     use_tun_bypass = host_tun_enabled(clash_dir)
@@ -192,17 +230,24 @@ def main():
     listeners = []
     tasks = []
     sub_datas = []
+    has_providers = False
     port = 19150
 
     for sub_name, pf in subs:
         data = parse_yaml(pf.read_text(encoding="utf-8", errors="ignore"))
-        sub_datas.append(data)
-        for idx, p in enumerate(data.get("proxies", []) or []):
-            if not isinstance(p, dict):
-                continue
+        if not isinstance(data, dict):
+            continue
+        if isinstance(data.get("proxy-providers"), dict) and data.get("proxy-providers"):
+            has_providers = True
+        raw_proxies = collect_profile_proxies(clash_dir, data)
+        # Ensure proxy-server-nameserver policy also covers provider node servers
+        sub_datas.append({"dns": data.get("dns"), "proxies": raw_proxies})
+        seen_names = set()
+        for idx, p in enumerate(raw_proxies):
             name = str(p.get("name") or "")
-            if not name or INFO_RE.search(name):
+            if not name or INFO_RE.search(name) or name in seen_names:
                 continue
+            seen_names.add(name)
             p2 = dict(p)
             uniq = f"N_{port}_{idx}"
             p2["name"] = uniq
@@ -220,7 +265,10 @@ def main():
             port += 1
 
     if not tasks:
-        print("当前订阅中未找到可测节点。", file=sys.stderr)
+        if has_providers:
+            print("当前订阅使用了 proxy-providers 外部节点集，暂未发现本地 YAML 缓存；请先在 Clash Verge 更新一次代理集合，或直接使用 Script.js 的通用规则与 WARP 兜底。", file=sys.stderr)
+        else:
+            print("当前订阅中未找到可测节点。", file=sys.stderr)
         shutil.rmtree(tmp, ignore_errors=True)
         sys.exit(1)
 

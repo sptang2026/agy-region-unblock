@@ -23,18 +23,31 @@ while [[ $# -gt 0 ]]; do
 done
 
 detect_proxy_port() {
-  # 1. macOS system proxy via scutil
-  local sc_port=""
+  # 1. Active macOS system proxy via scutil (only trust when HTTPEnable == 1)
+  local sc_out="" sc_enabled="" sc_port=""
   if command -v scutil >/dev/null 2>&1; then
-    sc_port="$(scutil --proxy 2>/dev/null | awk '/HTTPPort/ {print $3; exit}')"
-    if [[ "$sc_port" =~ ^[0-9]+$ ]] && [[ "$sc_port" -gt 0 ]]; then
+    sc_out="$(scutil --proxy 2>/dev/null || true)"
+    sc_enabled="$(printf '%s\n' "$sc_out" | awk '/HTTPEnable/ {print $3; exit}')"
+    sc_port="$(printf '%s\n' "$sc_out" | awk '/HTTPPort/ {print $3; exit}')"
+    if [[ "$sc_enabled" == "1" ]] && [[ "$sc_port" =~ ^[0-9]+$ ]] && [[ "$sc_port" -gt 0 ]]; then
       echo "$sc_port"
       return 0
     fi
   fi
 
-  # 2. Clash Verge Rev config.yaml mixed-port
-  local clash_cfg="$TARGET_HOME/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/config.yaml"
+  # 2. Clash Verge Rev verge.yaml (verge_mixed_port) & config.yaml (mixed-port)
+  local clash_base="$TARGET_HOME/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev"
+  local verge_cfg="$clash_base/verge.yaml"
+  if [[ -f "$verge_cfg" ]]; then
+    local v_port
+    v_port="$(awk -F: '/^[[:space:]]*verge_mixed_port[[:space:]]*:/ {gsub(/[[:space:]]/, "", $2); print $2; exit}' "$verge_cfg")"
+    if [[ "$v_port" =~ ^[0-9]+$ ]] && [[ "$v_port" -gt 0 ]]; then
+      echo "$v_port"
+      return 0
+    fi
+  fi
+
+  local clash_cfg="$clash_base/config.yaml"
   if [[ -f "$clash_cfg" ]]; then
     local cfg_port
     cfg_port="$(awk -F: '/^[[:space:]]*mixed-port[[:space:]]*:/ {gsub(/[[:space:]]/, "", $2); print $2; exit}' "$clash_cfg")"
